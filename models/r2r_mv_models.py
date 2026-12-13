@@ -11,6 +11,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from models.unishapemodel_r2r import UniShapeR2R, rag_scheme_ot
+from utils.retrieval_utility import mask_empty_retrieval
 
 
 class LinearChannelCombiner(nn.Module):
@@ -99,6 +100,7 @@ class UniShapeMVR2R(UniShapeR2R):
                         cls_m.dtype
                     )
                 )
+                cls_rag = mask_empty_retrieval(index_rag, cls_rag)
             else:
                 cls_rag = None
 

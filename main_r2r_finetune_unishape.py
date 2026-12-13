@@ -110,6 +110,34 @@ def main():
         "--finetune_checkpoint_path",
         default="./pretrained_model_ckpt/unishape_checkpoint_finetune.pth",
     )
+    parser.add_argument(
+        "--debug_visualize",
+        action="store_true",
+        help="Save educational intermediate plots/JSON without changing the default experiment.",
+    )
+    parser.add_argument(
+        "--debug_dir",
+        default="debug_outputs",
+        help="Output directory for --debug_visualize (relative paths are under the project root).",
+    )
+    parser.add_argument(
+        "--debug_every",
+        type=int,
+        default=10,
+        help="Refresh training-curve plots every N epochs in debug mode.",
+    )
+    parser.add_argument(
+        "--debug_neighbors",
+        type=int,
+        default=5,
+        help="Number of retrieved knowledge-base series to visualize.",
+    )
+    parser.add_argument(
+        "--debug_rag_epoch",
+        type=int,
+        default=None,
+        help="Debug-only override for the FAISS rebuild period; do not use for reported results.",
+    )
 
     args = parser.parse_args()
     device = torch.device(args.cuda if torch.cuda.is_available() else "cpu")
@@ -123,6 +151,19 @@ def main():
     args.rag_type_backbone = UNISHAPE_QUERY_CONFIG[args.dataset]["backbone"]
 
     args.shape_ratio = UNISHAPE_SHAPE_RATIO[args.dataset]
+    args.shape_alpha = 0.05
+
+    if args.debug_rag_epoch is not None:
+        if not args.debug_visualize:
+            raise ValueError("--debug_rag_epoch requires --debug_visualize")
+        if args.debug_rag_epoch < 2:
+            raise ValueError("--debug_rag_epoch must be at least 2")
+        print(
+            "[debug] overriding paper rag_epoch {} -> {} (visual test only)".format(
+                args.rag_epoch, args.debug_rag_epoch
+            )
+        )
+        args.rag_epoch = args.debug_rag_epoch
 
     _length = UNISHAPE_QUERY_CONFIG[args.dataset]["length"]
     _process = UNISHAPE_QUERY_CONFIG[args.dataset]["process"]
@@ -252,6 +293,31 @@ def main():
     X_train_transformed = psg_m.fit_transform(psg_train_dataset)
     X_test_transformed = psg_m.transform(psg_test_dataset)
 
+    debug_dir = None
+    kb_path = source_dir + "source_data.dat"
+    if args.debug_visualize:
+        from utils.debug_visualization import (
+            prepare_debug_dir,
+            save_dataset_overview,
+            save_pipeline_summary,
+            save_query_feature_overview,
+        )
+
+        debug_dir = prepare_debug_dir(PROJECT_DIR, args.debug_dir, args.dataset)
+        save_dataset_overview(train_x, train_target, debug_dir)
+        save_query_feature_overview(X_train_transformed, debug_dir)
+        save_pipeline_summary(
+            debug_dir,
+            args.dataset,
+            train_x,
+            train_target,
+            test_x,
+            test_target,
+            X_train_transformed,
+            kb_path,
+            args,
+        )
+
     model_list = []
     optimizer_list = []
     # Each ensemble member retains its original learning rate and seed offset.
@@ -285,11 +351,18 @@ def main():
         model = load_pretrained_model(args, model)
 
         model = model.to(device)
+        model.debug_capture_losses = args.debug_visualize
         optimizer = torch.optim.AdamW(
             [{"params": model.parameters()}], lr=lr_list[_i], weight_decay=args.weight_decay
         )
         model_list.append(model)
         optimizer_list.append(optimizer)
+
+    if args.debug_visualize:
+        from utils.debug_visualization import save_loss_guide, save_model_parameter_summary
+
+        save_loss_guide(debug_dir, args)
+        save_model_parameter_summary(model_list[-1], debug_dir)
 
     print("Start finetuning: ")
 
@@ -390,10 +463,27 @@ def main():
     best_states = None
     best_index_raw = None
     best_epoch = -1
+    debug_history = {
+        "epoch": [],
+        "train_loss": [],
+        "val_loss": [],
+        "classification_ce": [],
+        "shape_prototype": [],
+        "weighted_shape": [],
+        "val_accuracy": [],
+        "rag_build_epochs": [],
+    }
 
     for epoch in range(args.epoch):
         epoch_train_loss = 0
         num_iterations = 0
+        debug_loss_sums = {
+            "classification_ce": 0.0,
+            "shape_prototype": 0.0,
+            "weighted_shape": 0.0,
+        }
+        debug_loss_batches = 0
+        epoch_gradient_summary = None
 
         if (epoch > start_epoch) and ((epoch + 1) % args.rag_epoch == 0) and (epoch < end_epoch):
             if args.rag_length == "raw":
@@ -412,6 +502,20 @@ def main():
                 norm_d=args.rag_datanorm,
             )
             print("FAISS index built successfully.")
+            if args.debug_visualize:
+                from utils.debug_visualization import save_r2r_snapshot
+
+                debug_history["rag_build_epochs"].append(epoch)
+                save_r2r_snapshot(
+                    model_list[-1],
+                    test_set,
+                    index_raw,
+                    kb_path,
+                    debug_dir,
+                    device,
+                    epoch,
+                    num_neighbors=args.debug_neighbors,
+                )
 
         for m_j in range(args.ensemble_num_model):
 
@@ -420,7 +524,17 @@ def main():
 
                 model_list[m_j].train()
                 pred, step_loss = model_list[m_j](x, y, _rockt, index_raw)
+                if args.debug_visualize:
+                    for name in debug_loss_sums:
+                        debug_loss_sums[name] += float(
+                            model_list[m_j].debug_loss_components[name].item()
+                        )
+                    debug_loss_batches += 1
                 step_loss.backward()
+                if args.debug_visualize and epoch_gradient_summary is None:
+                    from utils.debug_visualization import collect_gradient_summary
+
+                    epoch_gradient_summary = collect_gradient_summary(model_list[m_j])
                 optimizer_list[m_j].step()
                 epoch_train_loss += step_loss.item()
                 num_iterations += 1
@@ -429,6 +543,48 @@ def main():
             epoch_train_loss *= 1.0 / num_steps
 
         val_loss, val_accu = evaluate_model(args, val_loader, model_list, index_raw)
+
+        if args.debug_visualize:
+            from utils.debug_visualization import append_epoch_metrics, save_training_curves
+
+            component_averages = {
+                name: total / max(debug_loss_batches, 1)
+                for name, total in debug_loss_sums.items()
+            }
+
+            debug_history["epoch"].append(epoch)
+            debug_history["train_loss"].append(float(epoch_train_loss))
+            debug_history["val_loss"].append(float(val_loss))
+            debug_history["classification_ce"].append(
+                component_averages["classification_ce"]
+            )
+            debug_history["shape_prototype"].append(
+                component_averages["shape_prototype"]
+            )
+            debug_history["weighted_shape"].append(
+                component_averages["weighted_shape"]
+            )
+            debug_history["val_accuracy"].append(float(val_accu))
+            append_epoch_metrics(
+                debug_dir,
+                {
+                    "epoch": int(epoch),
+                    "rag_active": index_raw is not None,
+                    "losses": {
+                        "train_total": float(epoch_train_loss),
+                        "validation_total": float(val_loss),
+                        **component_averages,
+                    },
+                    "validation_accuracy": float(val_accu),
+                    "first_batch_gradients": epoch_gradient_summary or {},
+                },
+            )
+            if (
+                epoch == 0
+                or (epoch + 1) % max(args.debug_every, 1) == 0
+                or epoch + 1 == args.epoch
+            ):
+                save_training_curves(debug_history, debug_dir, args.rag_epoch)
 
         # Keep the best-validation checkpoint and its index; evaluate the test set once at the end.
         if min_val_loss > val_loss:

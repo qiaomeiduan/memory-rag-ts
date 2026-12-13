@@ -11,6 +11,7 @@ from timm.models.layers import trunc_normal_
 import torch.nn.functional as F
 from .networks import TokenGeneratorUnit, TransformerEnc, InceptionModule
 import faiss
+from utils.retrieval_utility import retrieve_with_utility, mask_empty_retrieval
 
 
 class TriFusionResidual(nn.Module):
@@ -92,6 +93,8 @@ class MFeatureFusion(nn.Module):
 
 
 def rag_scheme_ot(query, rag_index, k=10, eps=0.1):
+    if getattr(rag_index, "q_memory", None) is not None:
+        return retrieve_with_utility(query, rag_index, k=k, eps=eps)
     device = query.device
     B, D_dim = query.shape
 
@@ -172,6 +175,10 @@ class UniShapeR2R(nn.Module):
         self.scale_len = scale_len
         self.smooth_ratio = smooth_ratio
         self.faiss_near_num = config.faiss_near_num
+        # Populated only by the educational debug path. Keeping this disabled
+        # avoids retaining extra tensors during normal paper reproduction.
+        self.debug_capture_losses = False
+        self.debug_loss_components = {}
 
         self.unit_scale_list = nn.ModuleList()
         self.unit_scale_list_finetune = nn.ModuleList()
@@ -358,6 +365,7 @@ class UniShapeR2R(nn.Module):
             if index_rag is not None:
                 rag_logits = rag_scheme_ot(cls_m.detach(), index_rag, k=self.faiss_near_num)
                 cls_rag = self.rag_proj(rag_logits)
+                cls_rag = mask_empty_retrieval(index_rag, cls_rag)
             else:
                 cls_rag = None
 
@@ -420,5 +428,18 @@ class UniShapeR2R(nn.Module):
             total_loss = finetune_ce_loss
         else:
             total_loss = finetune_ce_loss + self.shape_alpha * token_proto_loss
+
+        if self.debug_capture_losses:
+            debug_shape_loss = (
+                token_proto_loss.detach()
+                if self.shape_ratio != 0.0
+                else torch.zeros_like(finetune_ce_loss.detach())
+            )
+            self.debug_loss_components = {
+                "classification_ce": finetune_ce_loss.detach(),
+                "shape_prototype": debug_shape_loss,
+                "weighted_shape": self.shape_alpha * debug_shape_loss,
+                "total": total_loss.detach(),
+            }
 
         return cls_results, total_loss

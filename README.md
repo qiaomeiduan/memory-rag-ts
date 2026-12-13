@@ -20,7 +20,7 @@ R2R is evaluated on **128 UCR datasets**, **30 additional datasets**, and **10 U
 - **30 Additional Datasets:** [Google Drive](https://drive.google.com/file/d/1vuh6mgNrNKjHr9MMRQP0J0_gGA4dE7E3/view?usp=sharing)
 - **UEA Archive (30 datasets, 10 used):** [Multivariate UEA datasets](http://www.timeseriesclassification.com)
 
-Please refer to **page 13** of the [PDF](https://www.cs.ucr.edu/~eamonn/time_series_data_2018/BriefingDocument2018.pdf) document for the password to access the zipped file of the UCR archive (128 datasets).
+Please refer to **page 13** of the [PDF](![alt text](image.png)) document for the password to access the zipped file of the UCR archive (128 datasets).
 
 The 10 UEA datasets are CharacterTrajectories, DuckDuckGeese, EigenWorms, FaceDetection, HandMovementDirection, Handwriting, MotorImagery, NATOPS, SelfRegulationSCP2, and SpokenArabicDigits.
 
